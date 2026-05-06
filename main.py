@@ -52,6 +52,13 @@ BASE_AMOUNT    = 5.0     # $ for first trade
 MTG_MULTIPLIER = 2.0     # instant retrade multiplier on loss
 ACCOUNT_TYPE   = "DEMO"  # "DEMO" or "REAL"
 
+CONNECT_RETRIES = 5
+CONNECT_TIMEOUT = 30
+API_TIMEOUT     = 35
+RESULT_TIMEOUT_BUFFER = 20
+RECONNECT_DELAY = 5
+
+
 # ═══════════════════════════════════════════════════
 #              ASSET NAME MAPPING
 # ═══════════════════════════════════════════════════
@@ -170,28 +177,166 @@ ASSET_MAP = {
     'NVIDIA': 'NVDA',    'NVDA': 'NVDA',
 }
 
+ASSET_ALIASES = {}
+
+def normalize_asset_name(value: str | None) -> str:
+    """Return a comparison-safe asset key from a signal or pyquotex name."""
+    if not value:
+        return ""
+    cleaned = value.upper()
+    cleaned = cleaned.replace("–", "-").replace("—", "-")
+    cleaned = re.sub(r"[\u200b\u200c\u200d\ufeff]", "", cleaned)
+    cleaned = re.sub(r"[^A-Z0-9/()_ -]", " ", cleaned)
+    cleaned = re.sub(r"\bOTC\b", " OTC ", cleaned)
+    cleaned = re.sub(r"\s+", " ", cleaned).strip()
+    return re.sub(r"[^A-Z0-9]", "", cleaned)
+
+
+def _alias_keys(*values: str) -> set[str]:
+    return {key for value in values if (key := normalize_asset_name(value))}
+
+
+def register_asset_aliases(display_name: str, asset_code: str) -> None:
+    """Add every common spelling for one Quotex instrument to the resolver cache."""
+    if not display_name or not asset_code:
+        return
+
+    code = asset_code.strip()
+    display = display_name.replace("\n", " ").strip()
+    compact_code = code.replace("_otc", "").replace("_OTC", "")
+    is_otc = "_otc" in code.lower() or "OTC" in display.upper()
+
+    aliases = {display, code, compact_code}
+    if is_otc:
+        aliases.update({
+            f"{compact_code} OTC",
+            f"{compact_code} (OTC)",
+            f"{compact_code}_otc",
+        })
+
+    if len(compact_code) == 6 and compact_code.isalpha():
+        slash = f"{compact_code[:3]}/{compact_code[3:]}"
+        aliases.add(slash)
+        if is_otc:
+            aliases.update({f"{slash} OTC", f"{slash} (OTC)"})
+
+    for key in _alias_keys(*aliases):
+        ASSET_ALIASES[key] = code
+
+
+for _display, _code in ASSET_MAP.items():
+    register_asset_aliases(_display, _code)
+
+
+def refresh_asset_aliases_from_quotex() -> int:
+    """Import live instrument names from pyquotex after connecting."""
+    if not quotex_client:
+        return 0
+    try:
+        assets = quotex_client.get_all_asset_name() or []
+    except Exception as exc:
+        log.warning(f"⚠️  Could not read Quotex asset list: {exc}")
+        return 0
+
+    count = 0
+    for item in assets:
+        if not isinstance(item, (list, tuple)) or len(item) < 2:
+            continue
+        asset_code = str(item[0]).strip()
+        display_name = str(item[1]).strip()
+        if asset_code:
+            register_asset_aliases(display_name, asset_code)
+            count += 1
+    return count
+
+
+def extract_pair_raw(text: str) -> str | None:
+    """Extract the pair/asset line from common Telegram signal formats."""
+    patterns = [
+        r"(?:Currency\s*Pair|Currency|Pair|Asset|Symbol)\s*[:：\-➡>]*\s*([^\n\r]+)",
+        r"(?:💷|💱|📊|🏦)\s*([^\n\r]+)",
+    ]
+    for pattern in patterns:
+        match = re.search(pattern, text, re.IGNORECASE)
+        if match:
+            candidate = clean_pair_raw(match.group(1))
+            if candidate:
+                return candidate
+
+    # Fallback for compact messages like "EUR/USD OTC BUY" or "EURUSD-OTC CALL".
+    match = re.search(
+        r"\b([A-Z]{3}\s*/?\s*[A-Z]{3}|BTC\s*/?\s*USD|ETH\s*/?\s*USD|XAU\s*/?\s*USD|XAG\s*/?\s*USD)\b\s*(?:\(?\s*OTC\s*\)?)?",
+        text,
+        re.IGNORECASE,
+    )
+    if match:
+        tail = text[match.start():match.end()]
+        otc_after = re.match(r"\s*\(?\s*OTC\s*\)?", text[match.end():], re.IGNORECASE)
+        if otc_after:
+            tail += otc_after.group(0)
+        return clean_pair_raw(tail)
+    return None
+
+
+def clean_pair_raw(value: str) -> str | None:
+    """Remove emojis, labels, trade words, and payout text around an asset name."""
+    if not value:
+        return None
+    value = value.split("\n", 1)[0]
+    value = re.sub(r"(?i)\b(BUY|SELL|CALL|PUT|UP|DOWN|HIGHER|LOWER|EXPIRATION|ENTRY|TIME)\b.*$", "", value)
+    value = re.sub(r"\d+(?:\.\d+)?\s*%.*$", "", value)
+    value = re.sub(r"[✅☑️✔️❌🔴🟢🟡🔥🚀⭐️•|]+", " ", value)
+    value = re.sub(r"\s+", " ", value).strip(" :-–—➡>\t")
+    return value or None
+
+
 def resolve_asset(pair_raw: str) -> str | None:
     """
-    Smart asset resolver with 3 fallback levels:
-    1. Exact match in ASSET_MAP
-    2. Case-insensitive exact match
-    3. Fuzzy: strip slashes/spaces and try again
+    Smart asset resolver using static aliases plus live Quotex instruments.
+
+    Handles slash/no-slash pairs, OTC variants, emojis, different separators,
+    and display names returned by pyquotex.
     """
-    # Level 1: exact
-    if pair_raw in ASSET_MAP:
-        return ASSET_MAP[pair_raw]
-    # Level 2: uppercase exact
-    if pair_raw.upper() in ASSET_MAP:
-        return ASSET_MAP[pair_raw.upper()]
-    # Level 3: strip slash and spaces then try
-    cleaned = pair_raw.replace("/", "").replace(" ", "").upper()
-    if cleaned in ASSET_MAP:
-        return ASSET_MAP[cleaned]
-    # Level 4: check if any key contains the cleaned name
-    for key, val in ASSET_MAP.items():
-        if cleaned in key.replace("/", "").replace(" ", "").upper():
-            return val
+    pair_raw = clean_pair_raw(pair_raw) or ""
+    normalized = normalize_asset_name(pair_raw)
+    base = re.sub(r"OTC$", "", normalized)
+    wants_otc = "OTC" in normalized
+
+    ordered_keys: list[str] = []
+    if wants_otc and base:
+        ordered_keys.extend([f"{base}OTC", f"{base}_OTC"])
+    ordered_keys.append(normalized)
+    if base and not wants_otc:
+        ordered_keys.append(base)
+    elif base:
+        ordered_keys.append(base)
+
+    seen = set()
+    for key in ordered_keys:
+        key = normalize_asset_name(key)
+        if not key or key in seen:
+            continue
+        seen.add(key)
+        if key in ASSET_ALIASES:
+            return ASSET_ALIASES[key]
+
+    # Last-chance fuzzy match, but prefer exact-ish aliases to avoid wrong pairs.
+    fuzzy_keys = [key for key in ordered_keys if len(normalize_asset_name(key)) >= 5]
+    for key in fuzzy_keys:
+        normalized_key = normalize_asset_name(key)
+        matches = [
+            (alias, asset_code)
+            for alias, asset_code in ASSET_ALIASES.items()
+            if normalized_key == alias or normalized_key in alias or alias in normalized_key
+        ]
+        if wants_otc:
+            matches.sort(key=lambda item: ("OTC" not in item[0], len(item[0])))
+        else:
+            matches.sort(key=lambda item: ("OTC" in item[0], len(item[0])))
+        if matches:
+            return matches[0][1]
     return None
+
 
 # ═══════════════════════════════════════════════════
 #                    LOGGING
@@ -264,26 +409,25 @@ state = BotState()
 
 def parse_signal(text: str) -> dict | None:
     try:
-        if "BUY" not in text.upper() and "SELL" not in text.upper():
-            return None
-        if "currency pair" not in text.lower():
+        text_upper = text.upper()
+        direction_match = re.search(r"\b(BUY|CALL|UP|HIGHER|SELL|PUT|DOWN|LOWER)\b", text_upper)
+        if not direction_match:
             return None
 
-        pair_match = re.search(r"Currency Pair[:\s]+(.+?)(?:\n|$)", text, re.IGNORECASE)
-        if not pair_match:
+        pair_raw = extract_pair_raw(text)
+        if not pair_raw:
             return None
-        pair_raw = pair_match.group(1).strip()
 
         asset = resolve_asset(pair_raw)
         if not asset:
-            log.warning(f"⚠️  Unknown asset: '{pair_raw}' — skipping signal")
+            log.warning(f"⚠️  Unknown asset: '{pair_raw}' — no Quotex alias found; skipping signal")
             return None
 
-        exp_match = re.search(r"Expiration[:\s]+(\d+)\s*Minute", text, re.IGNORECASE)
+        exp_match = re.search(r"(?:Expiration|Expiry|Duration|Time)\s*[:：\-]*\s*(\d+)\s*(?:M|MIN|MINUTE|MINUTES)\b", text, re.IGNORECASE)
         duration  = int(exp_match.group(1)) * 60 if exp_match else 60
-        direction = "call" if "BUY" in text.upper() else "put"
+        direction = "call" if direction_match.group(1) in {"BUY", "CALL", "UP", "HIGHER"} else "put"
 
-        entry_match    = re.search(r"Entry\s*[:\s]+(\d{1,2}:\d{2}\s*(?:AM|PM))", text, re.IGNORECASE)
+        entry_match    = re.search(r"Entry\s*[:：\s-]+(\d{1,2}:\d{2}\s*(?:AM|PM)?)", text, re.IGNORECASE)
         entry_time_str = entry_match.group(1).strip() if entry_match else None
 
         return {
@@ -313,30 +457,97 @@ def parse_result(text: str) -> str | None:
 # ═══════════════════════════════════════════════════
 
 quotex_client = None
+trade_lock = asyncio.Lock()
+
+
+def quotex_account_mode() -> str:
+    return "REAL" if ACCOUNT_TYPE.upper() == "REAL" else "PRACTICE"
+
+
+async def call_with_timeout(awaitable, timeout: int = API_TIMEOUT, label: str = "Quotex call"):
+    try:
+        return await asyncio.wait_for(awaitable, timeout=timeout)
+    except asyncio.TimeoutError:
+        log.error(f"⏱️  {label} timed out after {timeout}s")
+        raise
+
 
 async def init_quotex() -> bool:
     global quotex_client
-    log.info("🔌 Connecting to Quotex...")
-    quotex_client = Quotex(email=EMAIL, password=PASSWORD, lang="en")
-    check, reason = await quotex_client.connect()
-    if not check:
-        log.error(f"❌ Quotex connection FAILED: {reason}")
-        return False
-    await quotex_client.change_account(ACCOUNT_TYPE)
-    balance = await quotex_client.get_balance()
-    log.info(f"✅ Quotex connected | {ACCOUNT_TYPE} Balance: ${balance:.2f}")
-    return True
+    for attempt in range(1, CONNECT_RETRIES + 1):
+        try:
+            log.info(f"🔌 Connecting to Quotex... attempt {attempt}/{CONNECT_RETRIES}")
+            quotex_client = Quotex(email=EMAIL, password=PASSWORD, lang="en")
+            check, reason = await call_with_timeout(
+                quotex_client.connect(), CONNECT_TIMEOUT, "Quotex connect"
+            )
+            if not check:
+                log.error(f"❌ Quotex connection FAILED: {reason}")
+                await asyncio.sleep(RECONNECT_DELAY)
+                continue
+
+            await call_with_timeout(
+                quotex_client.change_account(quotex_account_mode()), API_TIMEOUT, "Quotex account switch"
+            )
+            refreshed = refresh_asset_aliases_from_quotex()
+            if refreshed:
+                log.info(f"📚 Loaded {refreshed} Quotex instruments for pair resolving")
+            else:
+                log.warning("⚠️  Quotex instrument list not ready; static pair aliases will be used")
+
+            balance = await call_with_timeout(quotex_client.get_balance(), API_TIMEOUT, "Quotex balance")
+            log.info(f"✅ Quotex connected | {ACCOUNT_TYPE} Balance: ${balance:.2f}")
+            return True
+        except Exception as exc:
+            log.error(f"❌ Quotex connect error: {exc}")
+            if attempt < CONNECT_RETRIES:
+                await asyncio.sleep(RECONNECT_DELAY)
+
+    return False
 
 
 async def ensure_connected() -> bool:
     global quotex_client
     try:
-        if await quotex_client.get_balance() is not None:
+        if quotex_client and await call_with_timeout(
+            quotex_client.check_connect(), API_TIMEOUT, "Quotex health check"
+        ):
             return True
     except Exception:
         pass
+
+    try:
+        if quotex_client and await call_with_timeout(
+            quotex_client.get_balance(), API_TIMEOUT, "Quotex balance check"
+        ) is not None:
+            return True
+    except Exception:
+        pass
+
     log.warning("⚠️  Reconnecting to Quotex...")
     return await init_quotex()
+
+
+async def get_tradeable_asset(asset: str) -> str | None:
+    """Validate an asset with Quotex and switch to the open OTC/live variant if needed."""
+    if not await ensure_connected():
+        return None
+    try:
+        asset_name, asset_data = await call_with_timeout(
+            quotex_client.get_available_asset(asset, force_open=True), API_TIMEOUT, f"asset availability {asset}"
+        )
+        if asset_data and len(asset_data) >= 3 and asset_data[2]:
+            if asset_name != asset:
+                log.info(f"🔁 Asset switched to open variant: {asset} → {asset_name}")
+            return asset_name
+        log.warning(f"⚠️  Asset closed or unavailable on Quotex: {asset} ({asset_data})")
+        return None
+    except AttributeError:
+        # Older pyquotex versions do not expose get_available_asset; try the resolved symbol directly.
+        return asset
+    except Exception as exc:
+        log.warning(f"⚠️  Could not verify asset {asset}: {exc}")
+        return asset
 
 # ═══════════════════════════════════════════════════
 #              TRADE EXECUTOR
@@ -354,39 +565,79 @@ async def wait_for_candle_boundary():
 
 
 async def place_one_trade(asset: str, direction: str,
-                           duration: int, amount: float) -> bool:
-    """Place one trade. Returns True=WIN, False=LOSS."""
-    if not await ensure_connected():
-        return False
+                           duration: int, amount: float) -> bool | None:
+    """Place one trade. Returns True=WIN, False=LOSS, None=not placed/unknown."""
+    trade_asset = await get_tradeable_asset(asset)
+    if not trade_asset:
+        return None
 
-    balance_before = await quotex_client.get_balance()
-    log.info(f"🎯 | {asset} | {direction.upper()} | ${amount} | {duration}s")
+    try:
+        balance_before = await call_with_timeout(quotex_client.get_balance(), API_TIMEOUT, "balance before trade")
+        log.info(f"🎯 | {trade_asset} | {direction.upper()} | ${amount} | {duration}s")
 
-    status, trade_id = await quotex_client.buy(
-        amount=amount, asset=asset,
-        direction=direction, duration=duration
-    )
+        status, buy_info = await call_with_timeout(
+            quotex_client.buy(amount=amount, asset=trade_asset, direction=direction, duration=duration),
+            API_TIMEOUT,
+            f"buy {trade_asset}",
+        )
 
-    if not status:
-        log.error(f"❌ Order rejected: {trade_id}")
-        return False
+        if not status:
+            log.error(f"❌ Order rejected: {buy_info}")
+            await ensure_connected()
+            return None
 
-    log.info(f"📌 Placed! ID: {trade_id} | waiting {duration + 3}s...")
-    await asyncio.sleep(duration + 3)
+        trade_id = buy_info.get("id") if isinstance(buy_info, dict) else buy_info
+        if not trade_id:
+            log.error(f"❌ Order accepted without trade id: {buy_info}")
+            return None
 
-    balance_after = await quotex_client.get_balance()
-    diff          = balance_after - balance_before
+        log.info(f"📌 Placed! ID: {trade_id} | waiting for result...")
+        result = await call_with_timeout(
+            quotex_client.check_win(trade_id),
+            duration + RESULT_TIMEOUT_BUFFER,
+            f"trade result {trade_id}",
+        )
 
-    if diff > 0:
-        log.info(f"🏆 WIN +${diff:.2f} | Balance: ${balance_after:.2f}")
-        state.session_wins   += 1
-        state.session_profit += diff
-        return True
-    else:
-        log.info(f"💔 LOSS ${diff:.2f} | Balance: ${balance_after:.2f}")
+        win_status = result
+        profit = None
+        if isinstance(result, tuple):
+            win_status, profit = result[0], result[1] if len(result) > 1 else None
+
+        if isinstance(win_status, str):
+            is_win = win_status.lower() == "win"
+        else:
+            is_win = bool(win_status)
+
+        if profit is None:
+            try:
+                profit = quotex_client.get_profit()
+            except Exception:
+                balance_after = await call_with_timeout(quotex_client.get_balance(), API_TIMEOUT, "balance after trade")
+                profit = balance_after - balance_before
+        else:
+            try:
+                balance_after = await call_with_timeout(quotex_client.get_balance(), API_TIMEOUT, "balance after trade")
+            except Exception:
+                balance_after = balance_before + float(profit)
+
+        profit = float(profit or 0)
+        if is_win:
+            log.info(f"🏆 WIN +${profit:.2f} | Balance: ${balance_after:.2f}")
+            state.session_wins   += 1
+            state.session_profit += profit
+            return True
+
+        log.info(f"💔 LOSS ${profit:.2f} | Balance: ${balance_after:.2f}")
         state.session_losses += 1
-        state.session_profit += diff
+        state.session_profit += profit
         return False
+    except asyncio.TimeoutError:
+        await ensure_connected()
+        return None
+    except Exception as exc:
+        log.error(f"❌ Trade execution error for {asset}: {exc}")
+        await ensure_connected()
+        return None
 
 
 async def trade_signal_with_mtg(signal: dict, label: str) -> bool:
@@ -413,6 +664,9 @@ async def trade_signal_with_mtg(signal: dict, label: str) -> bool:
     await wait_for_candle_boundary()
     win = await place_one_trade(asset, direction, duration, BASE_AMOUNT)
 
+    if win is None:
+        log.warning(f"⚠️  {label} Step 1 result unknown/not placed — aborting this signal")
+        return None
     if win:
         log.info(f"✅ {label} Step 1 WIN — {state.stats()}")
         return True
@@ -425,6 +679,9 @@ async def trade_signal_with_mtg(signal: dict, label: str) -> bool:
     await asyncio.sleep(2)  # tiny buffer then retrade
     win = await place_one_trade(asset, direction, duration, mtg_amount)
 
+    if win is None:
+        log.warning(f"⚠️  {label} Step 2 result unknown/not placed — aborting this signal")
+        return None
     if win:
         log.info(f"✅ {label} Step 2 MTG WIN — {state.stats()}")
         return True
@@ -443,15 +700,19 @@ async def handle_signal3(signal: dict):
     If any step wins  → reset.
     """
     global state
-    state.stage = STAGE_TRADING
+    async with trade_lock:
+        state.stage = STAGE_TRADING
 
-    won = await trade_signal_with_mtg(signal, "SIGNAL-3")
+        won = await trade_signal_with_mtg(signal, "SIGNAL-3")
 
-    if won:
-        state.reset()
-    else:
-        log.info("⚠️  Signal 3 both steps lost → armed for SIGNAL 4")
-        state.stage = STAGE_SIGNAL4
+        if won is None:
+            log.warning("⚠️  Signal 3 was not confirmed because of API/timeout issues → resetting safely")
+            state.reset()
+        elif won:
+            state.reset()
+        else:
+            log.info("⚠️  Signal 3 both steps lost → armed for SIGNAL 4")
+            state.stage = STAGE_SIGNAL4
 
 # ═══════════════════════════════════════════════════
 #           SIGNAL 4 SEQUENCE
@@ -463,16 +724,19 @@ async def handle_signal4(signal: dict):
     Win or lose → always reset after.
     """
     global state
-    state.stage = STAGE_TRADING
+    async with trade_lock:
+        state.stage = STAGE_TRADING
 
-    won = await trade_signal_with_mtg(signal, "SIGNAL-4")
+        won = await trade_signal_with_mtg(signal, "SIGNAL-4")
 
-    if won:
-        log.info("✅ Signal 4 recovered!")
-    else:
-        log.info("❌ Signal 4 also lost — cycle complete, resetting")
+        if won is None:
+            log.warning("⚠️  Signal 4 was not confirmed because of API/timeout issues")
+        elif won:
+            log.info("✅ Signal 4 recovered!")
+        else:
+            log.info("❌ Signal 4 also lost — cycle complete, resetting")
 
-    state.reset()
+        state.reset()
 
 # ═══════════════════════════════════════════════════
 #           MESSAGE HANDLER
@@ -512,9 +776,11 @@ async def handle_message(text: str):
     )
 
     if state.stage == STAGE_ARMED:
+        state.stage = STAGE_TRADING
         asyncio.create_task(handle_signal3(signal))
 
     elif state.stage == STAGE_SIGNAL4:
+        state.stage = STAGE_TRADING
         asyncio.create_task(handle_signal4(signal))
 
     elif state.stage == STAGE_TRADING:
